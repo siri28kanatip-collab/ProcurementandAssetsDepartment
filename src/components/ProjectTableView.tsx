@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ProjectItem,
   BudgetSource,
@@ -25,6 +25,8 @@ import {
   AlertCircle,
   HelpCircle,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Layers,
   Eye,
 } from 'lucide-react';
@@ -56,6 +58,21 @@ export const ProjectTableView: React.FC<ProjectTableViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [disburseFilter, setDisburseFilter] = useState<string>('all');
   const [guaranteeFilter, setGuaranteeFilter] = useState<string>('all');
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<number>(10);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [
+    selectedFiscalYear,
+    searchTerm,
+    sourceFilter,
+    typeFilter,
+    statusFilter,
+    disburseFilter,
+    guaranteeFilter,
+    pageSize,
+  ]);
 
   // Filter pipeline
   const filteredList = projects.filter((p) => {
@@ -96,6 +113,28 @@ export const ProjectTableView: React.FC<ProjectTableViewProps> = ({
     }
     return true;
   });
+
+  const totalItems = filteredList.length;
+  const effectivePageSize = pageSize === 0 ? Math.max(totalItems, 1) : pageSize;
+  const totalPages = Math.max(1, Math.ceil(totalItems / effectivePageSize));
+  const safePage = Math.min(currentPage, totalPages);
+  const startIndex = totalItems === 0 ? 0 : (safePage - 1) * effectivePageSize;
+  const endIndex = Math.min(startIndex + effectivePageSize, totalItems);
+  const paginatedList = filteredList.slice(startIndex, endIndex);
+
+  const getPageNumbers = (): (number | '...')[] => {
+    if (totalPages <= 7) {
+      return Array.from({ length: totalPages }, (_, i) => i + 1);
+    }
+    const pages: (number | '...')[] = [1];
+    if (safePage > 3) pages.push('...');
+    const start = Math.max(2, safePage - 1);
+    const end = Math.min(totalPages - 1, safePage + 1);
+    for (let i = start; i <= end; i++) pages.push(i);
+    if (safePage < totalPages - 2) pages.push('...');
+    pages.push(totalPages);
+    return pages;
+  };
 
   const canEdit = currentUser.role === 'officer';
   const isExecutive = currentUser.role === 'executive';
@@ -320,14 +359,14 @@ export const ProjectTableView: React.FC<ProjectTableViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredList.map((project, index) => {
+                paginatedList.map((project, index) => {
                   return (
                     <tr
                       key={project.id}
                       className="hover:bg-slate-50/80 transition-colors group"
                     >
                       <td className="py-3 px-3 text-center text-slate-500 tabular-nums font-mono">
-                        {index + 1}
+                        {startIndex + index + 1}
                       </td>
 
                       {/* Project Name & Item Type */}
@@ -527,6 +566,85 @@ export const ProjectTableView: React.FC<ProjectTableViewProps> = ({
             </tbody>
           </table>
         </div>
+
+        {/* Pagination Bar */}
+        {totalItems > 0 && (
+          <div className="px-4 py-3 bg-slate-50/80 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-3 text-slate-600">
+              <span>
+                แสดงรายการที่{' '}
+                <strong className="text-slate-900 tabular-nums">
+                  {startIndex + 1}
+                  {endIndex > startIndex + 1 ? ` - ${endIndex}` : ''}
+                </strong>{' '}
+                จากทั้งหมด <strong className="text-slate-900 tabular-nums">{totalItems}</strong> รายการ
+              </span>
+
+              <div className="flex items-center gap-1.5">
+                <label htmlFor="project-page-size" className="text-slate-500">
+                  แสดงหน้าละ
+                </label>
+                <select
+                  id="project-page-size"
+                  value={pageSize}
+                  onChange={(e) => setPageSize(Number(e.target.value))}
+                  className="px-2 py-1 bg-white border border-slate-300 rounded-md text-xs text-slate-800 focus:ring-1 focus:ring-indigo-500 focus:outline-none cursor-pointer"
+                >
+                  <option value={10}>10 รายการ</option>
+                  <option value={20}>20 รายการ</option>
+                  <option value={50}>50 รายการ</option>
+                  <option value={100}>100 รายการ</option>
+                  <option value={0}>ทั้งหมด</option>
+                </select>
+              </div>
+            </div>
+
+            {totalPages > 1 && (
+              <div className="flex items-center gap-1 self-end sm:self-auto">
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  disabled={safePage === 1}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>ก่อนหน้า</span>
+                </button>
+
+                {getPageNumbers().map((page, idx) =>
+                  page === '...' ? (
+                    <span key={`ellipsis-${idx}`} className="px-2 py-1 text-slate-400">
+                      ...
+                    </span>
+                  ) : (
+                    <button
+                      key={page}
+                      type="button"
+                      onClick={() => setCurrentPage(page)}
+                      className={`min-w-[30px] px-2 py-1.5 rounded-md border text-xs font-medium tabular-nums transition cursor-pointer ${
+                        page === safePage
+                          ? 'bg-indigo-600 border-indigo-600 text-white shadow-2xs'
+                          : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {page}
+                    </button>
+                  )
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={safePage === totalPages}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                >
+                  <span>ถัดไป</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
