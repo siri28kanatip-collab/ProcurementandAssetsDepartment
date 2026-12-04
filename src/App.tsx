@@ -7,6 +7,7 @@ import {
   saveProject,
   removeProject,
   bulkSaveProjects,
+  pushProjectsToFirebase,
 } from './services/api';
 import { useFirebase } from './components/FirebaseProvider';
 import { LoginScreen } from './components/LoginModal';
@@ -27,6 +28,9 @@ import {
   Database,
   CheckCircle2,
   Cloud,
+  CloudUpload,
+  AlertCircle,
+  X,
 } from 'lucide-react';
 
 export default function App() {
@@ -34,7 +38,10 @@ export default function App() {
     firebaseUser,
     isAuthReady,
     isSigningIn,
+    authError,
     signInWithGoogle,
+    signOutGoogle,
+    clearAuthError,
   } = useFirebase();
 
   // Current authenticated role state (from sessionStorage)
@@ -58,8 +65,10 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [isPushingCloud, setIsPushingCloud] = useState<boolean>(false);
   const [lastSyncTime, setLastSyncTime] = useState<string>('');
   const [fatalError, setFatalError] = useState<Error | null>(null);
+  const [showFirebaseBanner, setShowFirebaseBanner] = useState<boolean>(true);
 
   // Modals
   const [isFormModalOpen, setIsFormModalOpen] = useState(false);
@@ -75,6 +84,9 @@ export default function App() {
       setToastMessage(null);
     }, 3500);
   };
+
+  const canEdit = currentUser?.role === 'officer';
+  const isExecutive = currentUser?.role === 'executive';
 
   const hasVerifiedFirebaseAuth = Boolean(
     isAuthReady && firebaseUser && firebaseUser.emailVerified
@@ -125,7 +137,8 @@ export default function App() {
         (err) => {
           setIsLoading(false);
           setFatalError(err);
-        }
+        },
+        !isExecutive
       );
       return () => unsubscribe();
     }
@@ -137,7 +150,33 @@ export default function App() {
       }, 15000);
       return () => clearInterval(interval);
     }
-  }, [currentUser, isAuthReady, hasVerifiedFirebaseAuth, firebaseUser, loadData]);
+  }, [currentUser, isAuthReady, hasVerifiedFirebaseAuth, firebaseUser, isExecutive, loadData]);
+
+  // Connect Google account for Firebase Cloud persistence inside the app
+  const handleConnectFirebase = async () => {
+    clearAuthError();
+    const user = await signInWithGoogle();
+    if (user && user.emailVerified) {
+      showToast(`เชื่อมต่อ Firebase (${PROJECTS_COLLECTION}) ด้วยบัญชี ${user.email} สำเร็จ`);
+    } else if (user && !user.emailVerified) {
+      showToast('บัญชี Google นี้ยังไม่ได้ยืนยันอีเมล กรุณาใช้บัญชีที่ยืนยันแล้ว', 'error');
+    }
+  };
+
+  // Explicitly push current local/loaded dataset into Firebase Firestore
+  const handlePushToFirebase = async () => {
+    if (isExecutive || !hasVerifiedFirebaseAuth || projects.length === 0) return;
+    setIsPushingCloud(true);
+    try {
+      const updated = await pushProjectsToFirebase(projects);
+      setProjects(updated);
+      showToast(`บันทึกข้อมูลทั้งหมด (${updated.length} โครงการ) ลงฐานข้อมูล Firebase เรียบร้อยแล้ว`);
+    } catch (err) {
+      setFatalError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setIsPushingCloud(false);
+    }
+  };
 
   // Handle Logout
   const handleLogout = () => {
@@ -147,19 +186,24 @@ export default function App() {
     setActiveView('summary');
   };
 
-  const canEdit = currentUser?.role === 'officer';
-  const isExecutive = currentUser?.role === 'executive';
-
   // Handle Project Save (Create / Update)
   const handleSaveProject = async (project: ProjectItem, isNew: boolean) => {
     if (!canEdit) return;
     try {
       if (isNew) {
         setProjects((prev) => [project, ...prev]);
-        showToast(`บันทึกโครงการ "${project.name}" เรียบร้อยแล้ว`);
+        showToast(
+          hasVerifiedFirebaseAuth
+            ? `บันทึกโครงการ "${project.name}" ลงฐานข้อมูล Firebase เรียบร้อยแล้ว`
+            : `บันทึกโครงการ "${project.name}" เรียบร้อยแล้ว`
+        );
       } else {
         setProjects((prev) => prev.map((p) => (p.id === project.id ? project : p)));
-        showToast(`แก้ไขข้อมูลโครงการ "${project.name}" เรียบร้อยแล้ว`);
+        showToast(
+          hasVerifiedFirebaseAuth
+            ? `แก้ไขข้อมูลโครงการ "${project.name}" บน Firebase เรียบร้อยแล้ว`
+            : `แก้ไขข้อมูลโครงการ "${project.name}" เรียบร้อยแล้ว`
+        );
       }
       await saveProject(project, isNew, editingProject);
     } catch (err) {
@@ -382,19 +426,26 @@ export default function App() {
         </div>
       </header>
 
-      {/* Sub-bar: Database connection & quick refresh */}
+      {/* Sub-bar: Firebase database connection & quick refresh */}
       <div className="no-print bg-white border-b border-slate-200 py-1.5 px-4 sm:px-6 lg:px-8 text-[11px] text-slate-500">
         <div className="max-w-7xl mx-auto flex items-center justify-between flex-wrap gap-2">
-          <div className="flex items-center gap-2">
-            <Database className="w-3.5 h-3.5 text-indigo-600" />
+          <div className="flex items-center gap-2 flex-wrap">
+            <Database
+              className={`w-3.5 h-3.5 ${hasVerifiedFirebaseAuth ? 'text-emerald-600' : 'text-amber-600'}`}
+            />
             <span className="font-medium text-slate-700">
               ฐานข้อมูล {PROJECTS_COLLECTION}:
             </span>
-            <span>
-              {hasVerifiedFirebaseAuth
-                ? `ซิงค์ Firebase เรียลไทม์ (${projects.length} โครงการในระบบ)`
-                : `จัดเก็บและซิงค์ข้อมูลอัตโนมัติ (${projects.length} โครงการในระบบ)`}
-            </span>
+            {hasVerifiedFirebaseAuth ? (
+              <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
+                <span>เชื่อมต่อ Firebase Cloud แล้ว ({projects.length} โครงการ)</span>
+                <span className="text-slate-400 font-normal">· {firebaseUser?.email}</span>
+              </span>
+            ) : (
+              <span className="text-amber-700 font-medium">
+                บันทึกชั่วคราวในเครื่อง ({projects.length} โครงการ · ยังไม่เชื่อมต่อ Firebase Cloud)
+              </span>
+            )}
             {isSyncing && (
               <span className="text-indigo-600 flex items-center gap-1 font-medium">
                 <RefreshCw className="w-3 h-3 animate-spin" />
@@ -406,20 +457,43 @@ export default function App() {
             )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
             <span className="text-slate-600">
               ผู้ใช้งาน: <strong className="text-slate-900">{currentUser.displayName}</strong>
             </span>
-            {!hasVerifiedFirebaseAuth && isAuthReady && (
-              <button
-                onClick={() => signInWithGoogle()}
-                disabled={isSigningIn}
-                className="text-indigo-600 hover:text-indigo-700 font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                title="เชื่อมต่อบัญชี Google เพื่อซิงค์ข้อมูลขึ้น Firebase Cloud"
-              >
-                <Cloud className="w-3 h-3" />
-                <span>{isSigningIn ? 'กำลังซิงค์...' : 'ซิงค์ Firebase Cloud'}</span>
-              </button>
+            {isAuthReady && (
+              hasVerifiedFirebaseAuth ? (
+                <>
+                  {!isExecutive && (
+                    <button
+                      onClick={handlePushToFirebase}
+                      disabled={isPushingCloud || projects.length === 0}
+                      className="text-emerald-700 hover:text-emerald-800 font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      title="บันทึกข้อมูลทั้งหมดในหน้านี้ขึ้นฐานข้อมูล Firebase"
+                    >
+                      <CloudUpload className="w-3 h-3" />
+                      <span>{isPushingCloud ? 'กำลังบันทึก...' : 'อัปเดตขึ้น Firebase'}</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={() => signOutGoogle()}
+                    className="text-slate-400 hover:text-slate-600 transition cursor-pointer"
+                    title="ตัดการเชื่อมต่อบัญชี Google"
+                  >
+                    ตัดการเชื่อมต่อ Google
+                  </button>
+                </>
+              ) : (
+                <button
+                  onClick={handleConnectFirebase}
+                  disabled={isSigningIn}
+                  className="px-2.5 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  title="เชื่อมต่อบัญชี Google เพื่อจัดเก็บฐานข้อมูลบน Firebase Cloud"
+                >
+                  <Cloud className="w-3 h-3" />
+                  <span>{isSigningIn ? 'กำลังเชื่อมต่อ...' : 'เชื่อมต่อ Firebase'}</span>
+                </button>
+              )
             )}
             <button
               onClick={() => loadData(false)}
@@ -427,14 +501,57 @@ export default function App() {
               title="ดึงข้อมูลล่าสุดจากฐานข้อมูล"
             >
               <RefreshCw className="w-3 h-3" />
-              <span>รีเฟรชฐานข้อมูล</span>
+              <span>รีเฟรช</span>
             </button>
           </div>
         </div>
       </div>
 
       {/* Main Container Viewport */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-5">
+        {/* Optional Firebase Persistence Banner when not yet connected to Google Cloud */}
+        {isAuthReady && !hasVerifiedFirebaseAuth && showFirebaseBanner && !isExecutive && (
+          <div className="no-print bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-lg bg-amber-100 text-amber-700 shrink-0">
+                <Cloud className="w-5 h-5" />
+              </div>
+              <div className="text-xs">
+                <p className="font-bold text-amber-950">
+                  เชื่อมต่อ Firebase เพื่อเก็บฐานข้อมูล {PROJECTS_COLLECTION} ไว้ถาวร
+                </p>
+                <p className="text-amber-800 mt-0.5">
+                  เชื่อมต่อบัญชี Google เพื่อซิงค์และสำรองข้อมูลโครงการทั้งหมดลง Cloud Firestore อัตโนมัติ (ใช้งานข้ามเครื่องและไม่สูญหาย)
+                </p>
+                {authError && (
+                  <p className="mt-1.5 text-red-700 font-medium flex items-center gap-1">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{authError}</span>
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+              <button
+                onClick={handleConnectFirebase}
+                disabled={isSigningIn}
+                className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg shadow-xs transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                <span>{isSigningIn ? 'กำลังเชื่อมต่อ...' : 'เชื่อมต่อ Firebase ทันที'}</span>
+              </button>
+              <button
+                onClick={() => setShowFirebaseBanner(false)}
+                className="p-1.5 text-amber-700 hover:bg-amber-100 rounded-lg transition cursor-pointer"
+                title="ซ่อนแจ้งเตือน"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {isLoading ? (
           <div className="min-h-[400px] flex flex-col items-center justify-center gap-3">
             <RefreshCw className="w-8 h-8 text-indigo-600 animate-spin" />

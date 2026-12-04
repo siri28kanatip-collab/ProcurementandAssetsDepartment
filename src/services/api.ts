@@ -50,6 +50,7 @@ const MAX_UPDATED_BY_LEN = 150;
 const MAX_MEMBER_UIDS = 20;
 
 const seededUids = new Set<string>();
+const syncedLocalUids = new Set<string>();
 
 export function sanitizeId(rawId?: string): string {
   const cleaned = (rawId || '')
@@ -251,24 +252,139 @@ async function seedInitialProjects(user: User): Promise<void> {
   seededUids.add(user.uid);
 
   const seedSource = await fetchLocalOrServerProjects();
-  const batch = writeBatch(db);
-  for (const item of seedSource) {
-    const sanitized = sanitizeProjectFields(
-      { ...item, ownerUid: user.uid, memberUids: [user.uid] },
-      user.uid
-    );
-    const ref = doc(db, PROJECTS_COLLECTION, sanitized.id);
-    batch.set(ref, {
-      ...sanitized,
-      ownerUid: user.uid,
-      memberUids: [user.uid],
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+  const isAdmin = isBootstrappedAdminUser(user);
+  const initialSeedIds = new Set(INITIAL_PROJECTS.map((p) => p.id));
+
+  for (let i = 0; i < seedSource.length; i += 400) {
+    const batch = writeBatch(db);
+    for (const item of seedSource.slice(i, i + 400)) {
+      const scopedId =
+        !isAdmin && initialSeedIds.has(item.id)
+          ? `${item.id}-${user.uid.slice(0, 8)}`
+          : item.id;
+      const sanitized = sanitizeProjectFields(
+        { ...item, id: scopedId, ownerUid: user.uid, memberUids: [user.uid] },
+        user.uid
+      );
+      const ref = doc(db, PROJECTS_COLLECTION, sanitized.id);
+      batch.set(ref, {
+        ...sanitized,
+        ownerUid: user.uid,
+        memberUids: [user.uid],
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, PROJECTS_COLLECTION);
+    }
+  }
+}
+
+async function syncLocalCustomProjectsToFirestore(
+  user: User,
+  remoteIds: Set<string>
+): Promise<void> {
+  if (syncedLocalUids.has(user.uid)) return;
+  syncedLocalUids.add(user.uid);
+
+  const cached = localStorage.getItem(STORAGE_KEY);
+  if (!cached) return;
+
+  let localList: ProjectItem[] = [];
+  try {
+    const parsed = JSON.parse(cached);
+    if (Array.isArray(parsed)) localList = parsed;
+  } catch {
+    return;
+  }
+
+  const initialSeedIds = new Set(INITIAL_PROJECTS.map((p) => p.id));
+  const unsyncedNewItems = localList.filter(
+    (p) => p.id && !initialSeedIds.has(p.id) && !remoteIds.has(p.id)
+  );
+
+  if (unsyncedNewItems.length === 0) return;
+
+  for (let i = 0; i < unsyncedNewItems.length; i += 400) {
+    const batch = writeBatch(db);
+    for (const item of unsyncedNewItems.slice(i, i + 400)) {
+      const sanitized = sanitizeProjectFields(
+        { ...item, ownerUid: user.uid, memberUids: [user.uid] },
+        user.uid
+      );
+      const ref = doc(db, PROJECTS_COLLECTION, sanitized.id);
+      batch.set(ref, {
+        ...sanitized,
+        ownerUid: user.uid,
+        memberUids: [user.uid],
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, PROJECTS_COLLECTION);
+    }
+  }
+}
+
+export async function pushProjectsToFirebase(
+  projectsToPush: ProjectItem[]
+): Promise<ProjectItem[]> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    throw new Error('กรุณาเชื่อมต่อบัญชี Google ก่อนบันทึกข้อมูลขึ้น Firebase');
   }
 
   try {
-    await batch.commit();
+    const existingSnap = await getDocs(getProjectsQuery(user));
+    const existingMap = new Map<string, ProjectItem>();
+    for (const d of existingSnap.docs) {
+      existingMap.set(d.id, docToProjectItem(d));
+    }
+
+    const isAdmin = isBootstrappedAdminUser(user);
+
+    for (let i = 0; i < projectsToPush.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const project of projectsToPush.slice(i, i + 400)) {
+        const sanitized = sanitizeProjectFields(project, user.uid);
+        const ref = doc(db, PROJECTS_COLLECTION, sanitized.id);
+        const existingItem = existingMap.get(sanitized.id);
+
+        if (!existingItem) {
+          batch.set(ref, {
+            ...sanitized,
+            ownerUid: user.uid,
+            memberUids: [user.uid],
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (existingItem.projectStatus === 'ดำเนินการแล้วเสร็จ' && !isAdmin) {
+          batch.update(ref, {
+            guaranteeStatus: sanitized.guaranteeStatus,
+            disbursementStatus: sanitized.disbursementStatus,
+            remarks: sanitized.remarks,
+            updatedBy: sanitized.updatedBy,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const { id: _id, ownerUid: _ownerUid, ...updatableFields } = sanitized;
+          batch.update(ref, {
+            ...updatableFields,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+    }
+
+    return await fetchProjects(user);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, PROJECTS_COLLECTION);
   }
@@ -277,20 +393,31 @@ async function seedInitialProjects(user: User): Promise<void> {
 export function subscribeToProjects(
   user: User,
   onData: (projects: ProjectItem[]) => void,
-  onError: (err: Error) => void
+  onError: (err: Error) => void,
+  canAutoWrite = true
 ): Unsubscribe {
   const q = getProjectsQuery(user);
 
   return onSnapshot(
     q,
     async (snapshot) => {
-      if (snapshot.empty && !seededUids.has(user.uid)) {
+      if (snapshot.empty && canAutoWrite && !seededUids.has(user.uid)) {
         try {
           await seedInitialProjects(user);
         } catch (err) {
           onError(err instanceof Error ? err : new Error(String(err)));
         }
         return;
+      }
+
+      if (canAutoWrite && !syncedLocalUids.has(user.uid)) {
+        const remoteIds = new Set(snapshot.docs.map((d) => d.id));
+        try {
+          await syncLocalCustomProjectsToFirestore(user, remoteIds);
+        } catch (err) {
+          onError(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
       }
 
       const items = snapshot.docs
@@ -463,8 +590,13 @@ export async function bulkSaveProjects(
   }
 
   try {
+    const existingSnap = await getDocs(getProjectsQuery(user));
+    const existingMap = new Map<string, ProjectItem>();
+    for (const d of existingSnap.docs) {
+      existingMap.set(d.id, docToProjectItem(d));
+    }
+
     if (mode === 'replace') {
-      const existingSnap = await getDocs(getProjectsQuery(user));
       const docsToDelete = existingSnap.docs;
       for (let i = 0; i < docsToDelete.length; i += 400) {
         const delBatch = writeBatch(db);
@@ -473,26 +605,41 @@ export async function bulkSaveProjects(
         }
         await delBatch.commit();
       }
+      existingMap.clear();
     }
 
-    const sanitizedList = projects.map((p) => {
-      const s = sanitizeProjectFields(p, user.uid);
-      return {
-        ...s,
-        ownerUid: user.uid,
-        memberUids: [user.uid],
-      };
-    });
+    const isAdmin = isBootstrappedAdminUser(user);
 
-    for (let i = 0; i < sanitizedList.length; i += 400) {
+    for (let i = 0; i < projects.length; i += 400) {
       const writeBatchChunk = writeBatch(db);
-      for (const item of sanitizedList.slice(i, i + 400)) {
-        const ref = doc(db, PROJECTS_COLLECTION, item.id);
-        writeBatchChunk.set(ref, {
-          ...item,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      for (const rawItem of projects.slice(i, i + 400)) {
+        const s = sanitizeProjectFields(rawItem, user.uid);
+        const ref = doc(db, PROJECTS_COLLECTION, s.id);
+        const existingItem = existingMap.get(s.id);
+
+        if (!existingItem) {
+          writeBatchChunk.set(ref, {
+            ...s,
+            ownerUid: user.uid,
+            memberUids: [user.uid],
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (existingItem.projectStatus === 'ดำเนินการแล้วเสร็จ' && !isAdmin) {
+          writeBatchChunk.update(ref, {
+            guaranteeStatus: s.guaranteeStatus,
+            disbursementStatus: s.disbursementStatus,
+            remarks: s.remarks,
+            updatedBy: s.updatedBy,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const { id: _id, ownerUid: _ownerUid, ...updatableFields } = s;
+          writeBatchChunk.update(ref, {
+            ...updatableFields,
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
       await writeBatchChunk.commit();
     }
